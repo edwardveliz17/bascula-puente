@@ -1,226 +1,79 @@
-/* ============================================================
-   sw.js — Service Worker para PesoTronic C.A
-   - Cacheo del shell (HTML, CSS, JS, fuentes, CDN)
-   - Estrategias: Cache First (estáticos), Network First (Firestore)
-   - Background Sync + Periodic Sync para cola de tickets offline
-   ============================================================ */
+/* PesoTronic - modo sin conexión.
+   - La página: primero internet (siempre la última versión); si no hay internet o tarda, la copia guardada.
+   - Librerías externas (Firebase, iconos, fuentes, Excel): se guardan la primera vez y luego salen del equipo.
+   - Los datos de Firebase (Firestore/Auth) NO pasan por aquí: tienen su propia copia local. */
+const VERSION = 'pesotronic-v1';
+const CACHE_APP = VERSION + '-app';
+const CACHE_LIBS = VERSION + '-libs';
+const HOSTS_LIBS = ['www.gstatic.com', 'cdnjs.cloudflare.com', 'cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
+const PRECARGA_LIBS = [
+  'https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js',
+  'https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js',
+  'https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css',
+  'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
+  'https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@600;700&display=swap'
+];
+const PRECARGA_APP = ['./', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
-   const VERSION = 'v3.0.0';
-   const CACHE_SHELL = `pesotronic-shell-${VERSION}`;
-   const CACHE_RUNTIME = `pesotronic-runtime-${VERSION}`;
-   const CACHE_FIREBASE = `pesotronic-firebase-${VERSION}`;
-   
-   // Assets del shell que deben precachearse al instalar
-   // ⚠️ IMPORTANTE: ajusta las rutas ./js/... según tu estructura real.
-   // Por ahora dejo solo las que existen (index.html + CDNs).
-   const SHELL_ASSETS = [
-     './',
-     './index.html',
-     './offline.html',
-     './manifest.json',
-     'https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@600;700&display=swap',
-     'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css'
-   ];
-   
-   // URLs que NUNCA deben cachearse (auth, tokens, etc.)
-   const NEVER_CACHE = [
-     '/__/auth/',
-     'firebaseapp.com/__/',
-     'identitytoolkit.googleapis.com',
-     'securetoken.googleapis.com'
-   ];
-   
-   // ============================================================
-   // INSTALL — Precachear el shell
-   // ============================================================
-   self.addEventListener('install', (event) => {
-     event.waitUntil(
-       (async () => {
-         const cache = await caches.open(CACHE_SHELL);
-         await Promise.allSettled(
-           SHELL_ASSETS.map(async (url) => {
-             try {
-               const req = new Request(url, { cache: 'reload' });
-               const res = await fetch(req);
-               if (res.ok) await cache.put(url, res);
-             } catch (err) {
-               console.warn('[SW] No se pudo precachear:', url, err.message);
-             }
-           })
-         );
-         await self.skipWaiting();
-       })()
-     );
-   });
-   
-   // ============================================================
-   // ACTIVATE — Limpiar cachés viejas
-   // ============================================================
-   self.addEventListener('activate', (event) => {
-     event.waitUntil(
-       (async () => {
-         const keys = await caches.keys();
-         const validas = [CACHE_SHELL, CACHE_RUNTIME, CACHE_FIREBASE];
-         await Promise.all(
-           keys.filter((k) => !validas.includes(k)).map((k) => caches.delete(k))
-         );
-         await self.clients.claim();
-   
-         // Registrar sincronización periódica (si el navegador la soporta)
-         if ('periodicSync' in self.registration) {
-           try {
-             await self.registration.periodicSync.register('sync-tickets-offline', {
-               minInterval: 5 * 60 * 1000 // 5 minutos
-             });
-           } catch (err) {
-             console.warn('[SW] Periodic Sync no disponible:', err.message);
-           }
-         }
-   
-         console.log('[SW] Activado y listo:', VERSION);
-       })()
-     );
-   });
-   
-   // ============================================================
-   // FETCH — Enrutador de estrategias
-   // ============================================================
-   self.addEventListener('fetch', (event) => {
-     const { request } = event;
-     const url = new URL(request.url);
-   
-     // Ignorar métodos no-GET y URLs excluidas
-     if (request.method !== 'GET') return;
-     if (NEVER_CACHE.some((p) => request.url.includes(p))) return;
-   
-     // Firestore / Firebase → Network First
-     if (
-       url.hostname.includes('firestore.googleapis.com') ||
-       url.hostname.includes('firebase') ||
-       url.hostname.includes('googleapis.com')
-     ) {
-       event.respondWith(networkFirst(request, CACHE_FIREBASE));
-       return;
-     }
-   
-     // Navegación HTML → Network First con fallback a offline.html
-     if (request.mode === 'navigate') {
-       event.respondWith(navegacionConFallback(request));
-       return;
-     }
-   
-     // Estáticos (CSS, JS, fuentes, imágenes) → Cache First
-     if (
-       request.destination === 'style' ||
-       request.destination === 'script' ||
-       request.destination === 'font' ||
-       request.destination === 'image'
-     ) {
-       event.respondWith(cacheFirst(request, CACHE_SHELL));
-       return;
-     }
-   
-     // Resto → Stale While Revalidate
-     event.respondWith(staleWhileRevalidate(request, CACHE_RUNTIME));
-   });
-   
-   // ============================================================
-   // ESTRATEGIAS DE CACHE
-   // ============================================================
-   
-   async function cacheFirst(request, cacheName) {
-     const cache = await caches.open(cacheName);
-     const cached = await cache.match(request);
-     if (cached) return cached;
-     try {
-       const response = await fetch(request);
-       if (response.ok) cache.put(request, response.clone());
-       return response;
-     } catch (err) {
-       return new Response('Recurso no disponible offline', {
-         status: 503,
-         statusText: 'Offline'
-       });
-     }
-   }
-   
-   async function networkFirst(request, cacheName) {
-     const cache = await caches.open(cacheName);
-     try {
-       const response = await fetch(request);
-       if (response.ok && response.type !== 'opaque') {
-         cache.put(request, response.clone());
-       }
-       return response;
-     } catch (err) {
-       const cached = await cache.match(request);
-       if (cached) return cached;
-       return new Response(
-         JSON.stringify({ error: 'Sin conexión', offline: true }),
-         { status: 503, headers: { 'Content-Type': 'application/json' } }
-       );
-     }
-   }
-   
-   async function staleWhileRevalidate(request, cacheName) {
-     const cache = await caches.open(cacheName);
-     const cached = await cache.match(request);
-     const fetchPromise = fetch(request)
-       .then((response) => {
-         if (response.ok) cache.put(request, response.clone());
-         return response;
-       })
-       .catch(() => cached);
-     return cached || fetchPromise;
-   }
-   
-   async function navegacionConFallback(request) {
-     try {
-       const response = await fetch(request);
-       const cache = await caches.open(CACHE_SHELL);
-       cache.put(request, response.clone());
-       return response;
-     } catch (err) {
-       const cached = await caches.match(request);
-       if (cached) return cached;
-       const shell = await caches.match('./index.html');
-       if (shell) return shell;
-       const offline = await caches.match('./offline.html');
-       if (offline) return offline;
-       return new Response('<h1>Sin conexión</h1>', {
-         headers: { 'Content-Type': 'text/html; charset=utf-8' }
-       });
-     }
-   }
-   
-   // ============================================================
-   // BACKGROUND SYNC — Cola de tickets offline
-   // ============================================================
-   
-   self.addEventListener('sync', (event) => {
-     if (event.tag === 'sync-tickets-offline') {
-       event.waitUntil(sincronizarTicketsOffline());
-     }
-   });
-   
-   self.addEventListener('periodicsync', (event) => {
-     if (event.tag === 'sync-tickets-offline') {
-       event.waitUntil(sincronizarTicketsOffline());
-     }
-   });
-   
-   /**
-    * Notifica a todos los clientes abiertos que deben sincronizar.
-    * La sincronización REAL la hace el cliente (main.js) porque tiene
-    * acceso a Firebase Auth + Firestore SDK.
-    */
-   async function notificarClientes(tipo, payload) {
-     const clients = await self.clients.matchAll({ includeUncontrolled: true });
-     clients.forEach((client) => {
-       client.postMessage({ tipo, payload, timestamp: Date.now() });
-     });
-   }
-   
-   async function sincronizarTicketsOffline() {
-     await notificarClientes('SYNC_START', {});
-   }
+self.addEventListener('install', e => {
+  e.waitUntil((async () => {
+    const app = await caches.open(CACHE_APP);
+    await Promise.all(PRECARGA_APP.map(u => app.add(u).catch(() => {})));
+    const libs = await caches.open(CACHE_LIBS);
+    await Promise.all(PRECARGA_LIBS.map(u => fetch(u, { mode: 'no-cors' }).then(r => libs.put(u, r)).catch(() => {})));
+    self.skipWaiting();
+  })());
+});
+
+self.addEventListener('activate', e => {
+  e.waitUntil((async () => {
+    const claves = await caches.keys();
+    await Promise.all(claves.filter(k => k.startsWith('pesotronic-') && k !== CACHE_APP && k !== CACHE_LIBS).map(k => caches.delete(k)));
+    await self.clients.claim();
+  })());
+});
+
+function conLimite(promesa, ms) {
+  return new Promise((ok, mal) => { const t = setTimeout(() => mal(new Error('tiempo')), ms); promesa.then(r => { clearTimeout(t); ok(r); }, e => { clearTimeout(t); mal(e); }); });
+}
+
+self.addEventListener('fetch', e => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+
+  // 1) La página y archivos propios: internet primero (máx. 4 s), si no, la copia guardada.
+  if (url.origin === self.location.origin) {
+    e.respondWith((async () => {
+      const cache = await caches.open(CACHE_APP);
+      try {
+        const r = await conLimite(fetch(req), req.mode === 'navigate' ? 4000 : 6000);
+        if (r && r.ok) cache.put(req.mode === 'navigate' ? './' : req, r.clone()).catch(() => {});
+        return r;
+      } catch (err) {
+        const guardado = await cache.match(req, { ignoreSearch: true }) || (req.mode === 'navigate' ? await cache.match('./') : null);
+        if (guardado) return guardado;
+        throw err;
+      }
+    })());
+    return;
+  }
+
+  // 2) Librerías externas: la copia guardada primero; si no existe, se baja y se guarda.
+  if (HOSTS_LIBS.includes(url.hostname)) {
+    e.respondWith((async () => {
+      const cache = await caches.open(CACHE_LIBS);
+      const guardado = await cache.match(req);
+      if (guardado) return guardado;
+      try {
+        const r = await fetch(req);
+        if (r && (r.ok || r.type === 'opaque')) cache.put(req, r.clone()).catch(() => {});
+        return r;
+      } catch (err) {
+        throw err;
+      }
+    })());
+  }
+  // Todo lo demás (Firestore, Auth, etc.) sigue su camino normal.
+});

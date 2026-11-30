@@ -4,6 +4,15 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0f172a">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="apple-touch-icon" href="apple-touch-icon.png">
+    <meta name="mobile-web-app-capable" content="yes">
+    <script>
+        // Modo sin conexion / instalable: solo funciona servido por https (GitHub Pages), no como archivo local.
+        if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+            window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function (e) { console.warn('Sin modo sin conexión:', e); }); });
+        }
+    </script>
     <title>Sistema de Pesaje Comercial - PesoTronic C.A</title>
 
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@600;700&display=swap" rel="stylesheet">
@@ -1409,7 +1418,9 @@
                 <div class="form-group" style="display: inline-block; vertical-align: bottom;">
                     <button id="btnGenerarReporte" class="btn btn-primary" onclick="ejecutarBusquedaReporte()">Generar Reporte</button>
                     <button type="button" id="btnExportarReporte" class="btn btn-secondary" style="margin-left:6px;"><i class="fa-solid fa-file-excel"></i> Exportar Excel</button>
+                    <button type="button" id="btnRefrescarReporte" class="btn btn-secondary" style="margin-left:6px;" onclick="ejecutarBusquedaReporte(true)" title="Ignora la copia guardada en esta PC y lee todo desde Firebase"><i class="fa-solid fa-rotate"></i> Refrescar desde Firebase</button>
                 </div>
+                <div id="infoCacheReporte" style="display:none;margin-top:10px;font-size:12px;color:var(--text-muted);"></div>
                 <div id="indicadorReporte" style="display: none; margin-top: 15px; padding: 10px 14px; background: #0a0f1c; border: 1px solid var(--border-color); border-radius: 6px; font-size: 13px;">
                     <i class="fa-solid fa-spinner fa-spin"></i>
                     <span id="textoIndicadorReporte" style="color: var(--text-light); margin-left: 8px;">Cargando...</span>
@@ -2200,42 +2211,108 @@
             }
         };
 
+        // ---- Firma de tickets hechos sin internet ----
+        // v2: clave SECRETA POR EMPRESA (la crea el master y vive en Firestore; cada equipo la guarda en IndexedDB
+        //     como clave NO exportable). Ya no hay ninguna clave dentro del codigo.
+        // v1: clave antigua del codigo, solo para tickets que ya estaban en cola antes de esta version.
         const _K1 = "TU_CLAVE_MAESTRA_AQUI".substring(0, 8);
         const _K2 = "TU_CLAVE_MAESTRA_AQUI".substring(8, 16);
         const _K3 = "TU_CLAVE_MAESTRA_AQUI".substring(16, 24);
         const _K4 = "TU_CLAVE_MAESTRA_AQUI".substring(24, 32);
-
-        async function generarClaveHMAC() {
+        const _hexDe = buf => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+        const _slugSeg = () => String(window.usuarioActual ? window.usuarioActual.empresa : '').replace(/[@.]/g, '_');
+        function _idb() {
+            return new Promise((ok, mal) => {
+                const r = indexedDB.open('pesotronic_seguridad', 1);
+                r.onupgradeneeded = () => r.result.createObjectStore('claves');
+                r.onsuccess = () => ok(r.result); r.onerror = () => mal(r.error);
+            });
+        }
+        async function _idbLeer(k) { const db = await _idb(); return new Promise((ok, mal) => { const q = db.transaction('claves').objectStore('claves').get(k); q.onsuccess = () => ok(q.result || null); q.onerror = () => mal(q.error); }); }
+        async function _idbGuardar(k, v) { const db = await _idb(); return new Promise((ok, mal) => { const t = db.transaction('claves', 'readwrite'); t.objectStore('claves').put(v, k); t.oncomplete = () => ok(); t.onerror = () => mal(t.error); }); }
+        let _claveEmpCache = { slug: '', key: null };
+        async function claveEmpresa() {
+            const slug = _slugSeg(); if (!slug) return null;
+            if (_claveEmpCache.slug === slug && _claveEmpCache.key) return _claveEmpCache.key;
+            try { const k = await _idbLeer('hmac_' + slug); if (k) { _claveEmpCache = { slug, key: k }; return k; } } catch (e) { /* sin IndexedDB */ }
+            return null;
+        }
+        window.tieneClaveEmpresa = async () => !!(await claveEmpresa());
+        // Guarda la clave de la empresa (base64) como clave HMAC no exportable.
+        window.guardarClaveEmpresa = async function (b64) {
+            const raw = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+            if (raw.length !== 32) throw new Error('clave invalida');
+            const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+            await _idbGuardar('hmac_' + _slugSeg(), key);
+            _claveEmpCache = { slug: _slugSeg(), key };
+        };
+        async function generarClaveHMAC() {   // clave v1 (antigua)
             const claveCompleta = _K1 + _K2 + _K3 + _K4 + "_PesoTronic_Secure_2024";
-            const encoder = new TextEncoder();
-            return await crypto.subtle.importKey(
-                'raw', encoder.encode(claveCompleta),
-                { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']
-            );
+            return await crypto.subtle.importKey('raw', new TextEncoder().encode(claveCompleta), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
         }
-
+        function canonicoTicket(ticketObj) {
+            const sinFirma = { ...ticketObj };
+            delete sinFirma.firmaHMAC;
+            return JSON.stringify(sinFirma, Object.keys(sinFirma).sort());
+        }
+        window.canonicoTicket = canonicoTicket;
+        // Tickets que ya estaban en cola ANTES de esta version: unicos que pueden verificarse con la clave v1.
+        const _LEG_K = 'legacy_ok_ids';
+        function _legacyIds() { try { return new Set(JSON.parse(localStorage.getItem(_LEG_K) || 'null') || []); } catch (e) { return new Set(); } }
+        function _legacyGuardar(set) { try { localStorage.setItem(_LEG_K, JSON.stringify([...set].slice(-2000))); } catch (e) { /* se ignora */ } }
+        window.registrarColaAnterior = function () {
+            try {
+                if (localStorage.getItem(_LEG_K) !== null) return;
+                const ids = new Set();
+                for (let i = 0; i < localStorage.length; i++) {
+                    const k = localStorage.key(i);
+                    if (k && k.startsWith('offline_tickets_')) { (JSON.parse(localStorage.getItem(k) || '[]') || []).forEach(t => { if (!t.firmaV) ids.add(t.idLocal || t.id); }); }
+                }
+                _legacyGuardar(ids);
+            } catch (e) { /* se ignora */ }
+        };
         async function firmarTicket(ticketObj) {
-            const key = await generarClaveHMAC();
-            if (!key) return null;
-            const encoder = new TextEncoder();
-            const ticketSinFirma = { ...ticketObj };
-            delete ticketSinFirma.firmaHMAC;
-            const dataAFirmar = JSON.stringify(ticketSinFirma, Object.keys(ticketSinFirma).sort());
-            const firmaBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(dataAFirmar));
-            return Array.from(new Uint8Array(firmaBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+            const kEmp = await claveEmpresa();
+            ticketObj.firmaV = kEmp ? 2 : 1;       // va DENTRO de lo firmado
+            let key = kEmp;
+            if (!kEmp) {
+                // Sin la clave de la empresa en este equipo (nunca inicio sesion con internet tras la actualizacion): firma antigua, marcada.
+                key = await generarClaveHMAC();
+                const l = _legacyIds(); l.add(ticketObj.idLocal || ticketObj.id); _legacyGuardar(l);
+            }
+            const firma = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(canonicoTicket(ticketObj)));
+            return _hexDe(firma);
         }
-
+        // true = valida · false = alterada · null = no se puede comprobar todavia (falta la clave de la empresa)
         async function verificarFirmaTicket(ticketObj) {
-            if (!ticketObj.firmaHMAC) return false;
-            const key = await generarClaveHMAC();
-            if (!key) return false;
-            const encoder = new TextEncoder();
-            const ticketSinFirma = { ...ticketObj };
-            delete ticketSinFirma.firmaHMAC;
-            const dataAFirmar = JSON.stringify(ticketSinFirma, Object.keys(ticketSinFirma).sort());
-            const firmaGuardadaBytes = new Uint8Array(ticketObj.firmaHMAC.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-            return await crypto.subtle.verify('HMAC', key, firmaGuardadaBytes, encoder.encode(dataAFirmar));
+            if (!ticketObj.firmaHMAC || !/^[0-9a-f]{64}$/.test(ticketObj.firmaHMAC)) return false;
+            let key;
+            if (ticketObj.firmaV === 2) { key = await claveEmpresa(); if (!key) return null; }
+            else {
+                if (!_legacyIds().has(ticketObj.idLocal || ticketObj.id)) return false;   // v1 solo para lo que ya estaba en cola
+                key = await generarClaveHMAC();
+            }
+            const bytes = new Uint8Array(ticketObj.firmaHMAC.match(/.{1,2}/g).map(b => parseInt(b, 16)));
+            return await crypto.subtle.verify('HMAC', key, bytes, new TextEncoder().encode(canonicoTicket(ticketObj)));
         }
+        // Auditoria (master/admin): comprueba la firma que quedo guardada en Firestore junto al ticket.
+        // 'valida' | 'sin_firma' | 'invalida' | 'datos_alterados' | 'no_verificable'
+        window.verificarFirmaGuardada = async function (t) {
+            if (!t.firmaHMAC || !t.firmaPayload) return 'sin_firma';
+            let key;
+            if (t.firmaV === 2) { key = await claveEmpresa(); if (!key) return 'no_verificable'; }
+            else key = await generarClaveHMAC();
+            try {
+                const bytes = new Uint8Array(String(t.firmaHMAC).match(/.{1,2}/g).map(b => parseInt(b, 16)));
+                const ok = await crypto.subtle.verify('HMAC', key, bytes, new TextEncoder().encode(t.firmaPayload));
+                if (!ok) return 'invalida';
+                const p = JSON.parse(t.firmaPayload);
+                const igual = (a, b) => String(a ?? '') === String(b ?? '');
+                if (!igual(p.pesoBruto, t.pesoBruto) || !igual(p.placa, t.placa) || !igual(p.idLocal, t.idLocalOriginal)) return 'datos_alterados';
+                if (t.estado === 'COMPLETADO' && (!igual(p.tara, t.tara) || !igual(p.pesoNeto, t.pesoNeto))) return 'datos_alterados';
+                return 'valida';
+            } catch (e) { return 'invalida'; }
+        };
 
         async function generarHashSeguro(password) {
             const encoder = new TextEncoder();
@@ -2596,6 +2673,13 @@
             }
             if (codigoTicket && codigoTicket !== '--' && window.usuarioActual) {
                 localStorage.setItem('ultimo_ticket_' + window.usuarioActual.usuario, codigoTicket);
+                if (/^TICK-/.test(codigoTicket)) {
+                    try {
+                        const k = 'ultimo_oficial_' + String(window.usuarioActual.empresa).replace(/[@.]/g, '_');
+                        const n = extraerNumeroTicket(codigoTicket);
+                        if (n > (parseInt(localStorage.getItem(k) || '0', 10) || 0)) localStorage.setItem(k, String(n));
+                    } catch (e) { /* se ignora */ }
+                }
             }
             if ((!codigoTicket || codigoTicket === '--') && window.usuarioActual) {
                 localStorage.removeItem('ultimo_ticket_' + window.usuarioActual.usuario);
@@ -5218,7 +5302,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
         import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut, createUserWithEmailAndPassword, sendPasswordResetEmail } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-        import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, addDoc, doc, setDoc, getDoc, updateDoc, deleteDoc, onSnapshot, query, where, getDocs, orderBy, limit, startAfter, runTransaction, increment, Timestamp, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, addDoc, doc, setDoc as _setDoc, getDoc, updateDoc as _updateDoc, deleteDoc as _deleteDoc, onSnapshot, query, where, getDocs, getDocsFromCache, getDocsFromServer, orderBy, limit, startAfter, runTransaction, increment, Timestamp, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyDW7xknPGRbMJfshyLa2q0LDvoamod8wzY",
@@ -5241,6 +5325,161 @@
         let unsubscribeTaras = null;
         let unsubscribeUsuarios = null;
         window._ultimaListaFirestorePendientes = [];
+
+        // =====================================================================
+        //  COPIA LOCAL POR EMPRESA + CONTROL DE CAMBIOS (ahorra lecturas a Firebase)
+        //  - Solo se copian los catalogos de ESTA empresa: clientes, choferes, flota y productos.
+        //  - Un documento pequeño (sync_empresa/<empresa>) guarda una "version" por catalogo.
+        //    Al iniciar sesion se lee ese unico documento: si la version no cambio, el catalogo se
+        //    toma de la copia de este equipo (0 lecturas). Solo se vuelve a bajar el catalogo que cambio.
+        //  - Si ese documento no se puede leer (reglas sin actualizar), todo funciona como antes.
+        // =====================================================================
+        const _CATS = ['clientes', 'choferes', 'flota_propia', 'productos'];
+        const _slugEmp = () => String(window.usuarioActual.empresa).replace(/[@.]/g, '_');
+        const _verKey = cat => 'sync_ver_' + _slugEmp() + '_' + cat;
+        const _cntKey = cat => 'sync_n_' + _slugEmp() + '_' + cat;
+        const _tsKey = cat => 'sync_ts_' + _slugEmp() + '_' + cat;
+        const _EDAD_MAX_COPIA_MS = 24 * 60 * 60 * 1000;   // red de seguridad: como maximo cada 24 h se vuelve a validar contra el servidor
+        const _getLS = k => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } };
+        const _setLS = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* sin almacenamiento: solo se pierde el ahorro */ } };
+        const _metaRef = () => doc(db, 'sync_empresa', _slugEmp());
+        const _qCat = cat => query(collection(db, cat), where('empresaOwner', '==', window.usuarioActual.empresa));
+        let _metaRemota = null;      // version de cada catalogo en la nube (null = no se pudo leer)
+        let _metaVisto = {};
+        let _unsubMeta = null;
+        let _metaListoP = Promise.resolve();
+        const _verRemota = cat => (_metaRemota && _metaRemota[cat]) || 'base';
+        const _CAT_SET = new Set(_CATS);
+        function _catDeRef(ref) { try { const p = String(ref.path).split('/'); return (p.length === 2 && _CAT_SET.has(p[0])) ? p[0] : null; } catch (e) { return null; } }
+        function _soloContador(d) { const k = Object.keys(d || {}); return k.length > 0 && k.every(x => x === 'totalTickets' || x === 'ultimoTicket' || x === 'ultimaFechaTicket'); }
+        // Avisa a las demas PC de que un catalogo cambio. No espera respuesta: se encola justo detras del cambio.
+        function _marcarCambio(cat) {
+            if (!window.usuarioActual) return;
+            const tok = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+            // Si este equipo estaba al dia antes de este cambio, sigue al dia con su propio cambio.
+            if (_metaRemota && _getLS(_verKey(cat)) === _verRemota(cat)) _setLS(_verKey(cat), tok);
+            try { _setDoc(_metaRef(), { [cat]: tok }, { merge: true }).catch(() => { /* reglas sin actualizar o sin permiso: se ignora */ }); } catch (e) { /* se ignora */ }
+        }
+        // Mismas funciones de Firestore de siempre, pero avisando del cambio en los 4 catalogos.
+        function setDoc(ref, ...a) { const p = _setDoc(ref, ...a); const c = _catDeRef(ref); if (c) _marcarCambio(c); return p; }
+        function deleteDoc(ref, ...a) { const p = _deleteDoc(ref, ...a); const c = _catDeRef(ref); if (c) _marcarCambio(c); return p; }
+        function updateDoc(ref, ...a) {
+            const p = _updateDoc(ref, ...a); const c = _catDeRef(ref);
+            if (c) { if (c === 'clientes' && _soloContador(a[0])) _programarPintadoCache('clientes'); else _marcarCambio(c); }
+            return p;
+        }
+        const _timersPintado = {};
+        function _programarPintadoCache(cat) { clearTimeout(_timersPintado[cat]); _timersPintado[cat] = setTimeout(() => _pintarCat(cat, null), 700); }
+        function _pintarLista(cat, lista) {
+            if (cat === 'clientes') window.renderizarClientesUI(lista);
+            else if (cat === 'choferes') window.renderizarDirectorioChoferes(lista);
+            else if (cat === 'flota_propia') window.renderizarTarasFijas(lista);
+        }
+        // Lee un catalogo: de la copia local si esta al dia; del servidor solo si cambio o es la primera vez.
+        async function _leerCatalogo(cat, forzar) {
+            const q = _qCat(cat);
+            const desdeCache = async () => { try { return await getDocsFromCache(q); } catch (e) { return null; } };
+            if (!navigator.onLine) return await desdeCache();
+            const edad = Date.now() - (parseInt(_getLS(_tsKey(cat)) || '0', 10) || 0);
+            const alDia = !forzar && _metaRemota && _getLS(_verKey(cat)) === _verRemota(cat) && edad >= 0 && edad < _EDAD_MAX_COPIA_MS;
+            if (alDia) {
+                const c = await desdeCache();
+                const esperados = parseInt(_getLS(_cntKey(cat)) || '0', 10) || 0;
+                if (c && !(c.empty && esperados > 0)) return c;      // copia valida
+            }
+            const sv = await getDocsFromServer(q);                    // primera vez, o el catalogo cambio
+            if (_metaRemota) _setLS(_verKey(cat), _verRemota(cat));
+            _setLS(_cntKey(cat), String(sv.size));
+            _setLS(_tsKey(cat), String(Date.now()));
+            return sv;
+        }
+        async function _pintarCat(cat, snapForzado) {
+            try {
+                let snap = snapForzado;
+                if (!snap) { try { snap = await getDocsFromCache(_qCat(cat)); } catch (e) { snap = null; } }
+                if (!snap) return;
+                const lista = []; snap.forEach(d => lista.push({ id: d.id, ...d.data() }));
+                _pintarLista(cat, lista);
+            } catch (e) { window.reportarErrorLectura(cat, e); }
+        }
+        const _refrescando = {};
+        async function _refrescarCat(cat, forzar) {
+            if (_refrescando[cat]) { _refrescando[cat] = 2; return; }
+            _refrescando[cat] = 1;
+            try {
+                if (cat === 'productos') { if (window.cargarProductos) await window.cargarProductos(forzar); }
+                else {
+                    const primeraVez = !_getLS(_verKey(cat));
+                    const snap = await _leerCatalogo(cat, forzar);
+                    if (snap) { await _pintarCat(cat, snap); if (primeraVez && navigator.onLine && _metaRemota) window._copiaNuevos = (window._copiaNuevos || 0) + snap.size; }
+                }
+            } catch (e) { if (!(e && (e.code === 'unavailable' || /offline/i.test(String(e.message))))) window.reportarErrorLectura(cat, e); }
+            const otra = _refrescando[cat] === 2; _refrescando[cat] = 0;
+            if (otra) _refrescarCat(cat, false);
+        }
+        function detenerCopiaLocalEmpresa() {
+            if (_unsubMeta) { try { _unsubMeta(); } catch (e) { /* se ignora */ } _unsubMeta = null; }
+            _metaRemota = null; _metaVisto = {};
+        }
+        function iniciarCopiaLocalEmpresa() {
+            detenerCopiaLocalEmpresa();
+            let primero = true;
+            _metaListoP = new Promise(res => {
+                const guarda = setTimeout(res, 7000);
+                const alertarFallo = () => { _metaRemota = null; clearTimeout(guarda); res(); };
+                try {
+                    _unsubMeta = onSnapshot(_metaRef(), snap => {
+                        const d = snap.exists() ? snap.data() : {};
+                        _metaRemota = {}; _CATS.forEach(c => { _metaRemota[c] = (typeof d[c] === 'string' && d[c]) || 'base'; });
+                        clearTimeout(guarda); res();
+                        const esPrimero = primero; primero = false;
+                        _CATS.forEach(cat => { if (_metaVisto[cat] !== _metaRemota[cat]) { _metaVisto[cat] = _metaRemota[cat]; if (cat !== 'productos' || !esPrimero) _refrescarCat(cat, false); } });
+                        if (esPrimero) setTimeout(() => { if (window._copiaNuevos && window.mostrarToast) { mostrarToast('success', 'Copia local lista', window._copiaNuevos + ' registros de tu empresa guardados en este equipo.', 5000); window._copiaNuevos = 0; } }, 2500);
+                    }, err => {
+                        // Sin permiso (reglas sin actualizar) o sin red: se trabaja como antes, leyendo cada catalogo del servidor.
+                        alertarFallo();
+                        if (err && err.code === 'permission-denied') { console.warn('sync_empresa sin permiso: publica las reglas nuevas para activar el ahorro de lecturas.'); }
+                        _CATS.forEach(cat => { if (cat !== 'productos') _refrescarCat(cat, !navigator.onLine ? false : true); });
+                    });
+                } catch (e) { alertarFallo(); }
+            });
+            return _metaListoP;
+        }
+
+        // Clave secreta de la EMPRESA para firmar tickets hechos sin internet (ya no esta en el codigo).
+        // La crea el master la primera vez; los demas equipos la descargan al iniciar sesion con internet.
+        async function prepararClaveEmpresa() {
+            try {
+                if (window.registrarColaAnterior) window.registrarColaAnterior();
+                if (await window.tieneClaveEmpresa()) return;
+                if (!navigator.onLine) return;
+                const ref = doc(db, 'secretos_empresa', _slugEmp());
+                const snap = await conTimeout(getDoc(ref), 10000, 'clave de empresa');
+                if (snap.exists() && typeof snap.data().clave === 'string') { await window.guardarClaveEmpresa(snap.data().clave); }
+                else if (window.usuarioActual.esMaster) {
+                    const raw = crypto.getRandomValues(new Uint8Array(32));
+                    const b64 = btoa(String.fromCharCode(...raw));
+                    await conTimeout(_setDoc(ref, { clave: b64, creadaPor: window.usuarioActual.usuario, creadaEn: serverTimestamp() }), 12000, 'crear clave');
+                    await window.guardarClaveEmpresa(b64);
+                    mostrarToast('success', 'Firma segura activada', 'Se creó la clave de seguridad de tu empresa. Los demás equipos la reciben solos al iniciar sesión.', 8000);
+                } else {
+                    mostrarToast('warning', 'Firma segura pendiente', 'El usuario master debe iniciar sesión una vez con internet para activarla.', 8000);
+                    return;
+                }
+                if (window.sincronizarTicketsOffline) window.sincronizarTicketsOffline();
+            } catch (e) {
+                console.warn('clave de empresa:', e);
+                if (e && e.code === 'permission-denied') mostrarToast('warning', 'Reglas por actualizar', 'Publica las reglas de Firestore nuevas para activar la firma segura de tickets.', 8000);
+            }
+        }
+        // Boton "Actualizar datos": vuelve a bajar los 4 catalogos de la empresa.
+        window.actualizarCopiaLocal = async function () {
+            if (!window.usuarioActual) return;
+            if (!navigator.onLine) { mostrarToast('error', 'Sin conexión', 'Necesitas internet para actualizar la copia local.'); return; }
+            _CATS.forEach(cat => { _setLS(_verKey(cat), ''); });
+            await Promise.all(_CATS.map(cat => _refrescarCat(cat, true)));
+            mostrarToast('success', 'Datos actualizados', 'Clientes, choferes, flota y productos al día en este equipo.', 4000);
+        };
 
         const HEARTBEAT_MAX_MS = 15 * 60 * 1000;
         let ultimoHeartbeatEscrito = 0;
@@ -5401,17 +5640,126 @@
         async function actualizarContadorCliente(nombreCliente, ultimoTicket, fecha) {
             if (!nombreCliente || nombreCliente === 'EXTERNO') return;
             try {
-                const q = query(collection(db, "clientes"), where("nombre", "==", nombreCliente), where("empresaOwner", "==", window.usuarioActual.empresa));
-                const snapshot = await getDocs(q);
-                if (snapshot.empty) return;
-                const clienteDoc = snapshot.docs[0];
-                await updateDoc(doc(db, "clientes", clienteDoc.id), { totalTickets: increment(1), ultimoTicket: ultimoTicket, ultimaFechaTicket: Timestamp.fromDate(fecha) });
+                // Se busca primero en la copia local (sin consulta); solo si no esta se consulta a Firebase.
+                let clienteId = ((window.clientesCache || []).find(c => c.nombre === nombreCliente) || {}).id;
+                if (!clienteId) {
+                    const q = query(collection(db, "clientes"), where("nombre", "==", nombreCliente), where("empresaOwner", "==", window.usuarioActual.empresa));
+                    const snapshot = await getDocs(q);
+                    if (snapshot.empty) return;
+                    clienteId = snapshot.docs[0].id;
+                }
+                await updateDoc(doc(db, "clientes", clienteId), { totalTickets: increment(1), ultimoTicket: ultimoTicket, ultimaFechaTicket: Timestamp.fromDate(fecha) });
             } catch (err) { console.error("Error al actualizar contador del cliente:", err); }
         }
 
+
+        // ===== Copia local de reportes (días cerrados) =====
+        // Los días de hace más de 3 días ya no cambian casi nunca: se guardan en la PC (IndexedDB) y no se vuelven a leer de Firebase.
+        // Hoy y los 2 días anteriores siempre se leen de Firebase. Un día solo se guarda si TODOS sus tickets están COMPLETADO o ANULADO.
+        const _REP_TTL_MS = 7 * 24 * 3600 * 1000, _REP_DIAS_VIVOS = 2;
+        let _repDBp = null;
+        function _repAbrir() {
+            if (!_repDBp) _repDBp = new Promise((res, rej) => {
+                const r = indexedDB.open('pesotronic_reportes', 1);
+                r.onupgradeneeded = () => r.result.createObjectStore('dias');
+                r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+            });
+            return _repDBp;
+        }
+        async function _repTx(modo, fn) {
+            const d = await _repAbrir();
+            return new Promise((res, rej) => {
+                const tx = d.transaction('dias', modo); const out = fn(tx.objectStore('dias'));
+                tx.oncomplete = () => res(out && 'result' in out ? out.result : undefined); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error);
+            });
+        }
+        const _repKey = (dia) => (window.usuarioActual.empresa || '') + '|' + dia;
+        const _repDia = (ms) => { const d = new Date(ms); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+        const _repInicioDia = (ms) => { const d = new Date(ms); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+        function _repSer(v) {
+            if (v && typeof v.toMillis === 'function') return { __ts: v.toMillis() };
+            if (Array.isArray(v)) return v.map(_repSer);
+            if (v && typeof v === 'object') { const o = {}; Object.keys(v).forEach(k => { if (v[k] !== undefined) o[k] = _repSer(v[k]); }); return o; }
+            return v;
+        }
+        function _repDes(v) {
+            if (v && typeof v === 'object' && !Array.isArray(v) && '__ts' in v && Object.keys(v).length === 1) return Timestamp.fromMillis(v.__ts);
+            if (Array.isArray(v)) return v.map(_repDes);
+            if (v && typeof v === 'object') { const o = {}; Object.keys(v).forEach(k => { o[k] = _repDes(v[k]); }); return o; }
+            return v;
+        }
+        window.limpiarCacheReportes = async function() {
+            try {
+                const pre = (window.usuarioActual && window.usuarioActual.empresa || '') + '|';
+                await _repTx('readwrite', st => { st.delete(IDBKeyRange.bound(pre, pre + '￿')); return {}; });
+            } catch (e) { /* sin copia local: el reporte lee de Firebase */ }
+        };
+        async function planificarCacheReporte(fechaDesde, fechaHasta, forzar) {
+            const plan = { cacheados: [], fbDesde: fechaDesde, fbHasta: fechaHasta, diasLocal: 0, masViejo: 0 };
+            if (forzar || !window.indexedDB) return plan;
+            const hoy = _repInicioDia(Date.now()); const h = new Date(hoy);
+            const limiteCerrado = new Date(h.getFullYear(), h.getMonth(), h.getDate() - _REP_DIAS_VIVOS).getTime(); // días anteriores a esto son "cerrados"
+            const dias = []; let guardados = {};
+            for (let t = _repInicioDia(fechaDesde), n = 0; t <= fechaHasta && n < 800; n++) { dias.push(t); const d = new Date(t); t = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime(); }
+            let primerFalla = null, ultimoFalla = null;
+            for (const ini of dias) {
+                let hit = null;
+                if (ini < limiteCerrado) {
+                    try { const e = await _repTx('readonly', st => st.get(_repKey(_repDia(ini)))); if (e && e.guardadoEn && (Date.now() - e.guardadoEn) < _REP_TTL_MS) hit = e; } catch (err) { hit = null; }
+                }
+                if (hit) { guardados[ini] = hit; } else { if (primerFalla === null) primerFalla = ini; ultimoFalla = ini; }
+            }
+            if (primerFalla === null) { plan.fbDesde = null; plan.fbHasta = null; }
+            else {
+                const dU = new Date(ultimoFalla);
+                plan.fbDesde = Math.max(fechaDesde, primerFalla);
+                plan.fbHasta = Math.min(fechaHasta, new Date(dU.getFullYear(), dU.getMonth(), dU.getDate(), 23, 59, 59).getTime());
+            }
+            Object.keys(guardados).forEach(k => {
+                const ini = Number(k); const e = guardados[k];
+                const dentroFB = plan.fbDesde !== null && ini >= _repInicioDia(plan.fbDesde) && ini <= plan.fbHasta;
+                if (dentroFB) return; // ese día se vuelve a leer de Firebase junto con los de alrededor
+                plan.diasLocal++; if (!plan.masViejo || e.guardadoEn < plan.masViejo) plan.masViejo = e.guardadoEn;
+                (e.tickets || []).forEach(raw => { const t = _repDes(raw); const ms = t.created_at && t.created_at.toMillis ? t.created_at.toMillis() : 0; if (ms >= fechaDesde && ms <= fechaHasta) plan.cacheados.push({ ...t, _tiempo: ms, _local: true }); });
+            });
+            return plan;
+        }
+        async function guardarDiasCerradosReporte() {
+            try {
+                if (!window.indexedDB || reporteEstado.fbDesde == null || reporteEstado.hayMas) return;
+                const h = new Date(_repInicioDia(Date.now()));
+                const limiteCerrado = new Date(h.getFullYear(), h.getMonth(), h.getDate() - _REP_DIAS_VIVOS).getTime();
+                const porDia = {};
+                reporteTicketsGlobal.forEach(t => { if (t._offline || t._local || !t._tiempo || t._tiempo < reporteEstado.fbDesde || t._tiempo > reporteEstado.fbHasta) return; (porDia[_repDia(t._tiempo)] = porDia[_repDia(t._tiempo)] || []).push(t); });
+                let n = 0;
+                for (let t = _repInicioDia(reporteEstado.fbDesde), c = 0; t <= reporteEstado.fbHasta && c < 800; c++) {
+                    const d = new Date(t); const sig = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+                    const finDia = sig - 1000;
+                    // solo días completos (todo el día dentro de lo consultado), cerrados, y sin tickets pendientes
+                    if (t >= reporteEstado.fbDesde && finDia <= reporteEstado.fbHasta + 1000 && t < limiteCerrado) {
+                        const lista = porDia[_repDia(t)] || [];
+                        if (lista.every(x => x.estado === 'COMPLETADO' || x.estado === 'ANULADO')) {
+                            const limpio = lista.map(x => { const { _tiempo, _offline, _local, ...resto } = x; return _repSer(resto); });
+                            await _repTx('readwrite', st => { st.put({ guardadoEn: Date.now(), tickets: limpio }, _repKey(_repDia(t))); return {}; }); n++;
+                        }
+                    }
+                    t = sig;
+                }
+            } catch (e) { console.warn('No se pudo guardar la copia local del reporte:', e); }
+        }
+        function mostrarInfoCacheReporte(plan) {
+            const el = document.getElementById('infoCacheReporte'); if (!el) return;
+            if (plan && plan.diasLocal > 0) {
+                el.style.display = 'block';
+                el.innerHTML = `<i class="fa-solid fa-hard-drive"></i> ${plan.diasLocal} día(s) leídos de esta PC (sin gastar lecturas de Firebase, guardados desde ${new Date(plan.masViejo).toLocaleString()}). Si alguien anuló un ticket de esos días en otro equipo, usa "Refrescar desde Firebase".`;
+            } else { el.style.display = 'none'; el.innerHTML = ''; }
+        }
+
         async function obtenerLoteReporte(fechaDesde, fechaHasta, ultimoDoc) {
-            let q = query(collection(db, "tickets"), where("empresaOwner", "==", window.usuarioActual.empresa), orderBy("created_at", "desc"), limit(reporteEstado.tamanoLote));
-            if (ultimoDoc) q = query(collection(db, "tickets"), where("empresaOwner", "==", window.usuarioActual.empresa), orderBy("created_at", "desc"), startAfter(ultimoDoc), limit(reporteEstado.tamanoLote));
+            // El filtro de fechas se hace en Firebase: solo se leen (y cobran) los tickets del rango.
+            const base = [where("empresaOwner", "==", window.usuarioActual.empresa), where("created_at", ">=", Timestamp.fromMillis(fechaDesde)), where("created_at", "<=", Timestamp.fromMillis(fechaHasta)), orderBy("created_at", "desc")];
+            let q = query(collection(db, "tickets"), ...base, limit(reporteEstado.tamanoLote));
+            if (ultimoDoc) q = query(collection(db, "tickets"), ...base, startAfter(ultimoDoc), limit(reporteEstado.tamanoLote));
             const snapshot = await getDocs(q);
             const tickets = [];
             let ultimo = null;
@@ -5440,12 +5788,12 @@
             return filtrados;
         }
 
-        window.buscarTicketsPorRangoFechas = async function(fechaInicioInput, fechaFinInput) {
+        window.buscarTicketsPorRangoFechas = async function(fechaInicioInput, fechaFinInput, forzar) {
             if (!fechaInicioInput || !fechaFinInput) return mostrarToast('warning', 'Fechas incompletas', 'Selecciona ambas fechas.');
             if (!window.usuarioActual || !window.usuarioActual.usuario) return mostrarToast('error', 'Sin sesión', 'No hay sesión activa.');
             const fechaDesde = new Date(`${fechaInicioInput}T00:00:00`).getTime();
             const fechaHasta = new Date(`${fechaFinInput}T23:59:59`).getTime();
-            reporteEstado = { activo: true, fechaDesde, fechaHasta, ultimoDoc: null, totalCargados: 0, hayMas: true, cargando: false, tamanoLote: 100 };
+            reporteEstado = { activo: true, fechaDesde, fechaHasta, fbDesde: fechaDesde, fbHasta: fechaHasta, ultimoDoc: null, totalCargados: 0, hayMas: true, cargando: false, tamanoLote: 100 };
             reporteTicketsGlobal = [];
             document.querySelector("#tablaReporte tbody").innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">Cargando primer lote...</td></tr>`;
             document.getElementById('indicadorReporte').style.display = 'block';
@@ -5455,12 +5803,18 @@
             document.getElementById('btnGenerarReporte').disabled = true;
             iniciarProgressBar();
             const offlineEnRango = obtenerTicketsOfflineEnRango(fechaDesde, fechaHasta);
+            let plan = { cacheados: [], fbDesde: fechaDesde, fbHasta: fechaHasta, diasLocal: 0, masViejo: 0 };
+            try { plan = await planificarCacheReporte(fechaDesde, fechaHasta, forzar === true); } catch (e) { console.warn('Copia local de reportes no disponible:', e); }
+            reporteEstado.fbDesde = plan.fbDesde; reporteEstado.fbHasta = plan.fbHasta;
             try {
-                const resultado = await obtenerLoteReporte(fechaDesde, fechaHasta, null);
-                reporteTicketsGlobal = [...offlineEnRango, ...resultado.tickets];
+                let resultado = { tickets: [], ultimoDoc: null, hayMas: false };
+                if (plan.fbDesde !== null) resultado = await obtenerLoteReporte(plan.fbDesde, plan.fbHasta, null);
+                reporteTicketsGlobal = [...offlineEnRango, ...plan.cacheados, ...resultado.tickets];
                 reporteEstado.ultimoDoc = resultado.ultimoDoc;
                 reporteEstado.hayMas = resultado.hayMas;
                 reporteEstado.totalCargados = reporteTicketsGlobal.length;
+                mostrarInfoCacheReporte(plan);
+                if (!reporteEstado.hayMas) guardarDiasCerradosReporte();
                 renderizarTablaReporteAcumulativo();
                 document.getElementById('indicadorReporte').style.display = 'none';
                 completarProgressBar();
@@ -5469,6 +5823,18 @@
                 else document.getElementById('contenedorCargarMas').style.display = 'none';
             } catch (error) {
                 console.error("Error al cargar reporte:", error);
+                if (plan.cacheados.length || offlineEnRango.length) {
+                    // Sin conexión: se muestra lo que hay guardado en esta PC (los días recientes no están)
+                    reporteTicketsGlobal = [...offlineEnRango, ...plan.cacheados];
+                    reporteEstado.hayMas = false; reporteEstado.totalCargados = reporteTicketsGlobal.length;
+                    mostrarInfoCacheReporte(plan);
+                    renderizarTablaReporteAcumulativo();
+                    document.getElementById('indicadorReporte').style.display = 'none';
+                    document.getElementById('contenedorCargarMas').style.display = 'none';
+                    completarProgressBar();
+                    mostrarToast('warning', 'Sin conexión', 'Se muestran los días guardados en esta PC. Faltan los días recientes.');
+                    return;
+                }
                 document.querySelector("#tablaReporte tbody").innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--danger);">Error al cargar. Verifica tu conexión.</td></tr>`;
                 document.getElementById('indicadorReporte').style.display = 'none';
                 completarProgressBar();
@@ -5486,14 +5852,14 @@
             btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Cargando...';
             iniciarProgressBar();
             try {
-                const resultado = await obtenerLoteReporte(reporteEstado.fechaDesde, reporteEstado.fechaHasta, reporteEstado.ultimoDoc);
+                const resultado = await obtenerLoteReporte(reporteEstado.fbDesde, reporteEstado.fbHasta, reporteEstado.ultimoDoc);
                 reporteTicketsGlobal = [...reporteTicketsGlobal, ...resultado.tickets];
                 reporteEstado.ultimoDoc = resultado.ultimoDoc;
                 reporteEstado.hayMas = resultado.hayMas;
                 reporteEstado.totalCargados = reporteTicketsGlobal.length;
                 renderizarTablaReporteAcumulativo();
                 completarProgressBar();
-                if (!reporteEstado.hayMas) document.getElementById('contenedorCargarMas').style.display = 'none';
+                if (!reporteEstado.hayMas) { document.getElementById('contenedorCargarMas').style.display = 'none'; guardarDiasCerradosReporte(); }
             } catch (error) {
                 console.error("Error al cargar siguiente lote:", error);
                 completarProgressBar();
@@ -5603,8 +5969,8 @@
             window.imprimirTicket();
         };
 
-        window.ejecutarBusquedaReporte = function() {
-            window.buscarTicketsPorRangoFechas(document.getElementById("fechaInicio").value, document.getElementById("fechaFin").value);
+        window.ejecutarBusquedaReporte = function(forzar) {
+            window.buscarTicketsPorRangoFechas(document.getElementById("fechaInicio").value, document.getElementById("fechaFin").value, forzar === true);
         };
 
         document.getElementById('btnCargarMas').addEventListener('click', cargarSiguienteLote);
@@ -5632,6 +5998,7 @@
                     fechaAnulacion: fechaStr, anuladoPor: operadorLogueado, anuladoPorNombre: window.usuarioActual.nombre || null,
                     autorizadoPor: adminAutorizador, anuladoEn: serverTimestamp()
                 });
+                window.limpiarCacheReportes();
                 try {
                     await addDoc(collection(db, "auditoria_admin"), {
                         accion: 'anular-ticket', ticketId: docId, justificacion: justificacion,
@@ -6144,11 +6511,12 @@
             if (pendientes.length === 0) { if (window.actualizarBadgePendientes) window.actualizarBadgePendientes(); return; }
             _sincronizando = true;
             const empresaSan = String(window.usuarioActual.empresa).replace(/[@.]/g, '_');
-            let ultimoTicketSincronizado = "", subidos = 0, ticketsAlterados = 0;
+            let ultimoTicketSincronizado = "", subidos = 0, ticketsAlterados = 0, sinClave = 0;
             try {
                 for (const t of pendientes) {
                     try {
                         const esValido = await verificarFirmaTicket(t);
+                        if (esValido === null) { sinClave++; continue; }   // falta la clave de la empresa en este equipo: se queda en cola
                         if (!esValido) {
                             console.warn("⚠️ Ticket offline alterado detectado y apartado:", t);
                             ticketsAlterados++;
@@ -6169,6 +6537,7 @@
                             idLocalOriginal: t.idLocal || null,
                             ...(t.numeroContingencia ? { numeroContingencia: t.numeroContingencia } : {}),
                             origenSinConexion: true, sincronizadoEn: Timestamp.now(),
+                            firmaHMAC: t.firmaHMAC, firmaV: t.firmaV || 1, firmaPayload: window.canonicoTicket(t),
                             cliente: t.cliente, cedula: t.cedula, chofer: t.chofer, placa: t.placa,
                             tipoVehiculo: t.tipoVehiculo, tipoOperacion: t.tipoOperacion || 'CARGA',
                             producto: t.producto,
@@ -6220,9 +6589,11 @@
             window.obtenerYRenderizarPendientes(window._ultimaListaFirestorePendientes || []);
             if (window.actualizarBadgePendientes) window.actualizarBadgePendientes();
 
+            if (sinClave > 0) mostrarToast('warning', 'Falta la clave de seguridad', sinClave + ' ticket(s) esperan en este equipo. El usuario master debe iniciar sesión una vez con internet para activar la firma segura de la empresa.', 10000);
             if (ticketsAlterados > 0) {
                 mostrarToast('error', '🚨 ALERTA DE SEGURIDAD', `Se detectaron ${ticketsAlterados} tickets manipulados sin conexión. Se apartaron y NO se subieron.`);
             }
+            if (subidos > 0) { try { window.limpiarCacheReportes(); } catch (e) {} }   // pesadas viejas que se subieron tarde: la copia local de reportes se rehace
             if (subidos > 0 && ticketsAlterados === 0) {
                 mostrarToast('success', 'Conexión restablecida', `Se sincronizaron ${subidos} pesadas.`);
             }
@@ -7364,6 +7735,12 @@
             return { series, contingencia, totalTickets: tickets.length };
         };
         let _ultimaAuditoria = null;
+        const _TXT_FIRMA = { valida: 'FIRMA VÁLIDA', sin_firma: 'SIN FIRMA', invalida: 'FIRMA INVÁLIDA', datos_alterados: 'DATOS NO COINCIDEN', no_verificable: 'NO VERIFICABLE EN ESTE EQUIPO' };
+        function badgeFirma(e) {
+            if (!e) return '—';
+            const mal = e === 'invalida' || e === 'datos_alterados';
+            return `<span class="${e === 'valida' ? 'badge-completado' : (mal ? 'badge-anulado' : 'badge-sin-internet')}" style="${mal ? 'animation:none;' : ''}">${_TXT_FIRMA[e] || e}</span>`;
+        }
         function _fmtNumTicket(prefijo, n) { return formatearCodigoTicket(prefijo, n); }
         function pintarAuditoria(res, pendientesLocales) {
             _ultimaAuditoria = { res, pendientesLocales };
@@ -7385,9 +7762,9 @@
             const c = res.contingencia.slice().sort((a, b) => String(a.numeroContingencia).localeCompare(String(b.numeroContingencia)));
             html += `<div style="margin-top:12px;"><strong>Tickets hechos sin internet (${c.length + pendientesLocales.length})</strong></div>`;
             if (!c.length && !pendientesLocales.length) html += '<div class="panel-vacio">Ninguno en el rango.</div>';
-            else html += `<div class="tabla-wrapper"><table><thead><tr><th>Contingencia</th><th>Número oficial</th><th>Placa</th><th>Fecha</th></tr></thead><tbody>
-                ${pendientesLocales.map(t => `<tr><td>${escapeHtml(t.numeroContingencia || t.idLocal || '')}</td><td><span class="badge-sin-internet">PEND. NUMERACIÓN (en este equipo)</span></td><td>${escapeHtml(t.placa || '')}</td><td>${escapeHtml(t.fechaEntrada || '')}</td></tr>`).join('')}
-                ${c.map(t => `<tr><td>${escapeHtml(t.numeroContingencia)}</td><td><strong>${escapeHtml(t.ticket || '—')}</strong></td><td>${escapeHtml(t.placa || '')}</td><td>${escapeHtml(textoComoFecha(t.created_at))}</td></tr>`).join('')}
+            else html += `<div class="tabla-wrapper"><table><thead><tr><th>Contingencia</th><th>Número oficial</th><th>Placa</th><th>Fecha</th><th>Firma</th></tr></thead><tbody>
+                ${pendientesLocales.map(t => `<tr><td>${escapeHtml(t.numeroContingencia || t.idLocal || '')}</td><td><span class="badge-sin-internet">PEND. NUMERACIÓN (en este equipo)</span></td><td>${escapeHtml(t.placa || '')}</td><td>${escapeHtml(t.fechaEntrada || '')}</td><td>—</td></tr>`).join('')}
+                ${c.map(t => `<tr><td>${escapeHtml(t.numeroContingencia)}</td><td><strong>${escapeHtml(t.ticket || '—')}</strong></td><td>${escapeHtml(t.placa || '')}</td><td>${escapeHtml(textoComoFecha(t.created_at))}</td><td>${badgeFirma(t._firma)}</td></tr>`).join('')}
                 </tbody></table></div>`;
             cont.innerHTML = html;
             document.getElementById('btnExportarAuditoria').style.display = 'inline-flex';
@@ -7401,7 +7778,11 @@
             try {
                 const tickets = await leerTodosTickets(desde, hasta, (n) => { cont.innerHTML = `<div class="panel-vacio">Leyendo tickets... ${n}</div>`; });
                 const locales = leerCola('offline_tickets_' + window.usuarioActual.usuario).filter(t => !t.ticket);
-                pintarAuditoria(window.analizarSecuencia(tickets), locales);
+                const resAud = window.analizarSecuencia(tickets);
+                for (const t of resAud.contingencia) { try { t._firma = await window.verificarFirmaGuardada(t); } catch (e) { t._firma = 'no_verificable'; } }
+                const malas = resAud.contingencia.filter(t => t._firma === 'invalida' || t._firma === 'datos_alterados').length;
+                if (malas) mostrarToast('error', 'Tickets con firma dudosa', malas + ' ticket(s) hechos sin internet no pasan la verificación de firma. Revísalos en la tabla.', 10000);
+                pintarAuditoria(resAud, locales);
             } catch (e) { console.error(e); cont.innerHTML = '<div class="panel-vacio">No se pudo leer. Revise la conexión e intente de nuevo.</div>'; }
         });
         document.getElementById('btnExportarAuditoria').addEventListener('click', async () => {
@@ -7413,9 +7794,9 @@
             res.series.forEach(g => g.faltan.forEach(r => faltantes.push([g.prefijo, _fmtNumTicket(g.prefijo, r[0]), _fmtNumTicket(g.prefijo, r[1]), r[1] - r[0] + 1])));
             const repetidos = [['Serie', 'Número']];
             res.series.forEach(g => g.duplicados.forEach(n => repetidos.push([g.prefijo, _fmtNumTicket(g.prefijo, n)])));
-            const cont = [['Contingencia', 'Número oficial', 'Placa', 'Fecha', 'Estado'],
-                ...pendientesLocales.map(t => [t.numeroContingencia || t.idLocal || '', 'PENDIENTE DE NUMERACIÓN', t.placa || '', t.fechaEntrada || '', t.estado || '']),
-                ...res.contingencia.map(t => [t.numeroContingencia, t.ticket || '', t.placa || '', textoComoFecha(t.created_at), t.estado || ''])];
+            const cont = [['Contingencia', 'Número oficial', 'Placa', 'Fecha', 'Estado', 'Firma'],
+                ...pendientesLocales.map(t => [t.numeroContingencia || t.idLocal || '', 'PENDIENTE DE NUMERACIÓN', t.placa || '', t.fechaEntrada || '', t.estado || '', '']),
+                ...res.contingencia.map(t => [t.numeroContingencia, t.ticket || '', t.placa || '', textoComoFecha(t.created_at), t.estado || '', _TXT_FIRMA[t._firma] || ''])];
             const ok = await window.descargarExcel('auditoria_secuencia', { 'Resumen': resumen, 'Faltantes': faltantes, 'Repetidos': repetidos, 'Contingencia': cont });
             if (ok) mostrarToast('success', 'Exportado', 'Auditoría de secuencia descargada.');
         });
@@ -7636,6 +8017,7 @@
                 let datosActivo = true;
                 let nombreUsuario = null;
                 let empresaOwner = user.email; // sin dato en "usuarios": el usuario es su propia empresa (caso del master)
+                let perfilLeido = false, adminLeido = false;
                 try {
                     const docId = user.email.replace(/[@.]/g, '_');
                     let datosUsuario = null;
@@ -7651,7 +8033,8 @@
                         if (datosUsuario.nombre && String(datosUsuario.nombre).trim()) nombreUsuario = String(datosUsuario.nombre).trim();
                         if (datosUsuario.empresaOwner) empresaOwner = String(datosUsuario.empresaOwner).trim();
                     }
-                } catch(err) { /* se ignora: se usa el usuario como su propia empresa */ }
+                    perfilLeido = true;
+                } catch(err) { /* se ignora: abajo se usa el perfil guardado en este equipo */ }
                 // Usuario desactivado por el master: se cierra la sesión y no se carga nada.
                 if (datosActivo === false) {
                     try {
@@ -7671,7 +8054,30 @@
                     const rolesAdm = adminSnap.exists() && Array.isArray(adminSnap.data().roles) ? adminSnap.data().roles : [];
                     esMaster = rolesAdm.includes('master');
                     esAdminUi = esMaster || rolesAdm.includes('admin');
-                } catch (errAdm) { /* se ignora: sin dato no es master */ }
+                    adminLeido = true;
+                } catch (errAdm) { /* se ignora: abajo se usa el perfil guardado en este equipo */ }
+                // Perfil guardado en este equipo: permite entrar SIN internet con el rol y la empresa correctos.
+                const _clavePerfil = 'perfil_equipo_' + user.uid;
+                if (perfilLeido && adminLeido) {
+                    try { localStorage.setItem(_clavePerfil, JSON.stringify({ rol: rolReal, nombre: nombreUsuario, empresa: empresaOwner, esMaster, esAdmin: esAdminUi, correo: user.email, ts: Date.now() })); } catch (e) { /* se ignora */ }
+                } else {
+                    let guardado = null;
+                    try { guardado = JSON.parse(localStorage.getItem(_clavePerfil) || 'null'); } catch (e) { guardado = null; }
+                    if (guardado && guardado.correo === user.email) {
+                        if (!perfilLeido) { rolReal = guardado.rol || rolReal; nombreUsuario = guardado.nombre || nombreUsuario; empresaOwner = guardado.empresa || empresaOwner; }
+                        if (!adminLeido) { esMaster = !!guardado.esMaster; esAdminUi = !!guardado.esAdmin; }
+                        mostrarToast('warning', 'Modo sin conexión', 'Se usó el perfil guardado en este equipo. Los tickets quedan en cola y se suben al volver el internet.', 7000);
+                    } else if (!navigator.onLine) {
+                        // Sin internet y sin perfil guardado: no se asume ningun rol ni empresa.
+                        _appArrancadaPara = null;
+                        vistaPrincipal.style.display = 'none';
+                        vistaLogin.style.display = 'block';
+                        const msgSin = document.getElementById('msgError');
+                        msgSin.innerText = 'Sin internet: este equipo aún no tiene tu perfil guardado. Conéctate a internet una vez para poder trabajar sin conexión.';
+                        msgSin.style.display = 'block';
+                        return;
+                    }
+                }
                 window.usuarioActual = { usuario: user.email, nombre: nombreUsuario, rol: rolReal, empresa: empresaOwner, esMaster, esAdmin: esAdminUi };
                 document.getElementById('panelCierresCaja').style.display = esAdminUi ? 'block' : 'none';
                 if (window.actualizarBadgePendientes) window.actualizarBadgePendientes();
@@ -7691,43 +8097,41 @@
                 ultimoHeartbeatEscrito = Date.now();
                 iniciarHeartbeatRespaldo(user.email);
 
+                await prepararClaveEmpresa();
                 await window.sincronizarTicketsOffline();
+                try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* opcional */ }
                 try {
-                    // Último ticket generado por la EMPRESA (cualquier usuario): el más reciente por fecha de creación.
-                    const qUltimo = query(collection(db, "tickets"), where("empresaOwner", "==", window.usuarioActual.empresa), orderBy("created_at", "desc"), limit(1));
-                    const snapUltimo = await getDocs(qUltimo);
-                    const ultimoCodigo = snapUltimo.empty ? null : snapUltimo.docs[0].data().ticket;
-                    window.actualizarUltimoTicketUI(ultimoCodigo || "--");
+                    // Compara el ultimo ticket oficial de la EMPRESA en Firebase (contador) con el recordado en este equipo.
+                    const claveNum = 'ultimo_oficial_' + _slugEmp();
+                    let localNum = 0; try { localNum = parseInt(localStorage.getItem(claveNum) || '0', 10) || 0; } catch (e) { /* se ignora */ }
+                    let remotoNum = null;
+                    const cSnap = await getDoc(doc(db, "contadores", _idContadorEmpresa()));
+                    if (cSnap.exists()) remotoNum = cSnap.data().ultimoNumero || 0;
+                    else {
+                        const qUltimo = query(collection(db, "tickets"), where("empresaOwner", "==", window.usuarioActual.empresa), orderBy("created_at", "desc"), limit(1));
+                        const snapUltimo = await getDocs(qUltimo);
+                        remotoNum = snapUltimo.empty ? 0 : extraerNumeroTicket(snapUltimo.docs[0].data().ticket);
+                    }
+                    window.actualizarUltimoTicketUI(remotoNum > 0 ? formatearCodigoTicket(_abrevEmpresa(), remotoNum) : "--");
+                    if (remotoNum > localNum) {
+                        try { localStorage.setItem(claveNum, String(remotoNum)); } catch (e) { /* se ignora */ }
+                        if (localNum > 0) mostrarToast('info', 'Numeración al día', 'Otros equipos generaron ' + (remotoNum - localNum) + ' ticket(s) desde la última vez en este equipo. Ya está actualizado.', 7000);
+                    } else if (localNum > remotoNum) {
+                        const pend = window.contarPendientesLocales ? window.contarPendientesLocales() : 0;
+                        if (!pend) mostrarToast('error', 'Revisa la numeración', 'Este equipo recuerda un ticket mayor al que hay en Firebase (' + formatearCodigoTicket(_abrevEmpresa(), localNum) + '). Revisa la conexión y la sincronización antes de seguir.', 12000);
+                    }
                 } catch (err) {
                     const ultimoTicketGuardado = localStorage.getItem('ultimo_ticket_' + user.email);
                     window.actualizarUltimoTicketUI(ultimoTicketGuardado || "--");
                 }
                 await cargarConfiguracionImpresion(user.email);
                 await cargarConfiguracionSerial(user.email);
+                await iniciarCopiaLocalEmpresa();
                 window.cargarProductos();
                 setTimeout(() => { if (window.respaldoAutomatico) window.respaldoAutomatico({}); window.pintarEstadoRespaldoAuto && window.pintarEstadoRespaldoAuto(); }, 4000);
 
-                if (unsubscribeClientes) unsubscribeClientes();
-                unsubscribeClientes = onSnapshot(query(collection(db, "clientes"), where("empresaOwner", "==", window.usuarioActual.empresa)), (snapshot) => {
-                    const lista = [];
-                    snapshot.forEach((docSnap) => lista.push({ id: docSnap.id, ...docSnap.data() }));
-                    window.renderizarClientesUI(lista);
-                }, (err) => window.reportarErrorLectura('clientes', err));
-
-                if (unsubscribeChoferes) unsubscribeChoferes();
-                unsubscribeChoferes = onSnapshot(query(collection(db, "choferes"), where("empresaOwner", "==", window.usuarioActual.empresa)), (snapshot) => {
-                    const lista = [];
-                    snapshot.forEach((docSnap) => lista.push({ id: docSnap.id, ...docSnap.data() }));
-                    window.renderizarDirectorioChoferes(lista);
-                }, (err) => window.reportarErrorLectura('choferes', err));
-
-                if (unsubscribeTaras) unsubscribeTaras();
-                unsubscribeTaras = onSnapshot(query(collection(db, "flota_propia"), where("empresaOwner", "==", window.usuarioActual.empresa)), (snapshot) => {
-                    const lista = [];
-                    snapshot.forEach((docSnap) => lista.push({ id: docSnap.id, ...docSnap.data() }));
-                    window.renderizarTarasFijas(lista);
-                }, (err) => window.reportarErrorLectura('flota_propia', err));
-
+                // Clientes, choferes y flota: copia local de la empresa (se vuelven a bajar solo si cambian).
+                unsubscribeClientes = () => detenerCopiaLocalEmpresa();
                 if (unsubscribePendientes) unsubscribePendientes();
                 unsubscribePendientes = onSnapshot(query(collection(db, "tickets"), where("estado", "==", "PENDIENTE"), where("empresaOwner", "==", window.usuarioActual.empresa)), (snapshot) => {
                     const listaPendientes = [];
@@ -8287,13 +8691,14 @@
             _guardarNombres(_claveProductos(), window.productosCache);
             pintarProductos();
         }
-        window.cargarProductos = async function () {
+        window.cargarProductos = async function (forzar) {
             if (!window.usuarioActual) return;
             window.productosCache = _leerNombres(_claveProductos());
             pintarProductos();
             if (!navigator.onLine) return;
             try {
-                const snap = await conTimeout(getDocs(query(collection(db, 'productos'), where('empresaOwner', '==', window.usuarioActual.empresa))), 15000, 'productos');
+                const snap = await conTimeout(_leerCatalogo('productos', forzar === true), 15000, 'productos');
+                if (!snap) return;
                 const lista = [];
                 snap.forEach(d => { const n = d.data().nombre; if (n) lista.push(n); });
                 _fijarProductos([...lista, ..._leerNombres(_clavePendProductos())]);
