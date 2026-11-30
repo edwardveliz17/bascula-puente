@@ -2,7 +2,7 @@
    - La página: primero internet (siempre la última versión); si no hay internet o tarda, la copia guardada.
    - Librerías externas (Firebase, iconos, fuentes, Excel): se guardan la primera vez y luego salen del equipo.
    - Los datos de Firebase (Firestore/Auth) NO pasan por aquí: tienen su propia copia local. */
-const VERSION = 'pesotronic-v1';
+const VERSION = 'pesotronic-v2';
 const CACHE_APP = VERSION + '-app';
 const CACHE_LIBS = VERSION + '-libs';
 const HOSTS_LIBS = ['www.gstatic.com', 'cdnjs.cloudflare.com', 'cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
@@ -21,7 +21,7 @@ self.addEventListener('install', e => {
     const app = await caches.open(CACHE_APP);
     await Promise.all(PRECARGA_APP.map(u => app.add(u).catch(() => {})));
     const libs = await caches.open(CACHE_LIBS);
-    await Promise.all(PRECARGA_LIBS.map(u => fetch(u, { mode: 'no-cors' }).then(r => libs.put(u, r)).catch(() => {})));
+    await Promise.all(PRECARGA_LIBS.map(u => fetch(u, { mode: 'cors' }).then(r => (r && r.ok) ? libs.put(u, r) : null).catch(() => {})));
     self.skipWaiting();
   })());
 });
@@ -64,11 +64,13 @@ self.addEventListener('fetch', e => {
   if (HOSTS_LIBS.includes(url.hostname)) {
     e.respondWith((async () => {
       const cache = await caches.open(CACHE_LIBS);
-      const guardado = await cache.match(req);
+      let guardado = await cache.match(req);
+      // Una copia 'opaca' no sirve para los import de módulos (piden CORS): se ignora y se baja de nuevo.
+      if (guardado && guardado.type === 'opaque' && req.mode === 'cors') { await cache.delete(req); guardado = null; }
       if (guardado) return guardado;
       try {
         const r = await fetch(req);
-        if (r && (r.ok || r.type === 'opaque')) cache.put(req, r.clone()).catch(() => {});
+        if (r && r.ok && r.type !== 'opaque') cache.put(req, r.clone()).catch(() => {});
         return r;
       } catch (err) {
         throw err;
