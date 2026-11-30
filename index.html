@@ -8,6 +8,15 @@
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
     <meta name="mobile-web-app-capable" content="yes">
     <script>
+        // Sesión local (entrada con PIN): mientras dure, toda la app se comporta como "sin internet" y usa su cola local.
+        (function () {
+            try {
+                var d = Object.getOwnPropertyDescriptor(Navigator.prototype, 'onLine');
+                if (d && d.get) Object.defineProperty(navigator, 'onLine', { configurable: true, get: function () { return d.get.call(navigator) && !window._sesionLocal; } });
+            } catch (e) { /* si no se puede, la app sigue como antes */ }
+        })();
+    </script>
+    <script>
         // Modo sin conexion / instalable: solo funciona servido por https (GitHub Pages), no como archivo local.
         if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
             window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function (e) { console.warn('Sin modo sin conexión:', e); }); });
@@ -277,6 +286,8 @@
             border-bottom: 1px solid var(--border-color); padding-bottom: 16px; margin-bottom: 20px;
         }
 
+        @keyframes pulsoReconectar { 0%,100% { box-shadow: 0 0 0 0 rgba(245,158,11,.7); } 50% { box-shadow: 0 0 0 8px rgba(245,158,11,0); } }
+        .pulso-reconectar { animation: pulsoReconectar 1.2s infinite; }
         .modal {
             display: none; position: fixed; z-index: 1000;
             left: 0; top: 0; width: 100%; height: 100%;
@@ -674,6 +685,7 @@
             <div id="msgError" style="color: var(--danger); font-size:13px; margin-top:12px; display:none; text-align:center;">
                 Credenciales incorrectas.
             </div>
+            <div style="font-size:12px; color: var(--text-muted); margin-top:14px; text-align:center;"><i class="fa-solid fa-key"></i> Sin internet: escribe tu PIN en el campo Contraseña.</div>
         </form>
     </div>
 
@@ -689,6 +701,8 @@
             <div>
                 <button id="btnAbrirConfigImpresion" class="btn btn-secondary" style="display:none;"><i class="fa-solid fa-print"></i> Config. Impresión</button>
                 <button id="btnAbrirConfig" class="btn btn-warning" style="display:none;"><i class="fa-solid fa-sliders"></i> Puerto RS-232</button>
+                <button id="btnReconectar" class="btn btn-warning" style="display:none;" title="Volver a conectar con tu contraseña y subir tus tickets"><i class="fa-solid fa-wifi"></i> Conectar</button>
+                <button id="btnPin" class="btn btn-secondary" style="display:none;" title="Crear o cambiar tu PIN para trabajar sin internet"><i class="fa-solid fa-key"></i> PIN</button>
                 <button id="btnCerrarSesion" class="btn btn-dark"><i class="fa-solid fa-arrow-right-from-bracket"></i> Salir</button>
             </div>
         </div>
@@ -5302,7 +5316,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
         import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut, createUserWithEmailAndPassword, sendPasswordResetEmail } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-        import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, addDoc, doc, setDoc as _setDoc, getDoc, updateDoc as _updateDoc, deleteDoc as _deleteDoc, onSnapshot, query, where, getDocs, getDocsFromCache, getDocsFromServer, orderBy, limit, startAfter, runTransaction, increment, Timestamp, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, addDoc, doc, setDoc as _setDoc, getDoc, updateDoc as _updateDoc, deleteDoc as _deleteDoc, onSnapshot, query, where, getDocs, getDocsFromCache, getDocsFromServer, disableNetwork, enableNetwork, orderBy, limit, startAfter, runTransaction, increment, Timestamp, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyDW7xknPGRbMJfshyLa2q0LDvoamod8wzY",
@@ -5976,7 +5990,7 @@
         document.getElementById('btnCargarMas').addEventListener('click', cargarSiguienteLote);
 
         window.anularTicketFirestore = async function(docId, justificacion, adminAutorizador, operadorLogueado, esOffline) {
-            if (!auth.currentUser) throw new Error("Sin sesión activa.");
+            if (!auth.currentUser && !esOffline) throw new Error("Sin sesión activa.");
             const ahora = Timestamp.now();
             const fechaStr = new Date().toLocaleString();
             if (esOffline) {
@@ -6859,6 +6873,220 @@
             return true;
         }
 
+        // ===== PIN LOCAL: entrar a la PC SIN internet (turnos con varios operadores) =====
+        // El PIN se crea una vez con internet, se guarda solo en esta PC (hash PBKDF2, nunca el PIN) y NO es la contraseña de Firebase.
+        // Con PIN la app abre en "sesión local": todo se guarda en la cola de la PC. Al volver el internet el operador escribe
+        // su contraseña una vez y sus tickets suben con su propio usuario (las reglas de Firestore no cambian).
+        const _PIN_ITER = 150000, _PIN_DIAS_VALIDO = 30, _PIN_MAX_FALLOS = 5, _PIN_BLOQUEO_MS = 3 * 60 * 1000;
+        const _pinSlug = (email) => String(email || '').toLowerCase().replace(/[@.]/g, '_');
+        const _pinKey = (email) => 'pin_local_' + _pinSlug(email);
+        const _pinFallosKey = (email) => 'pin_fallos_' + _pinSlug(email);
+        const _b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+        const _unb64 = (t) => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+        async function _pinHash(pin, salt, iter) {
+            const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(pin)), 'PBKDF2', false, ['deriveBits']);
+            return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, k, 256));
+        }
+        function _pinLeer(email) { try { return JSON.parse(localStorage.getItem(_pinKey(email)) || 'null'); } catch (e) { return null; } }
+        function _pinDebil(p) { return /^(\d)\1+$/.test(p) || '0123456789'.includes(p) || '9876543210'.includes(p); }
+        async function guardarPinLocal(user, pin) {
+            const salt = crypto.getRandomValues(new Uint8Array(16));
+            const h = await _pinHash(pin, salt, _PIN_ITER);
+            localStorage.setItem(_pinKey(user.email), JSON.stringify({ v: 1, uid: user.uid, correo: user.email, salt: _b64(salt), hash: _b64(h), iter: _PIN_ITER, creado: Date.now(), verificadoEn: Date.now() }));
+            try { localStorage.removeItem(_pinFallosKey(user.email)); } catch (e) { /* se ignora */ }
+        }
+        function quitarPinLocal(email) { try { localStorage.removeItem(_pinKey(email)); localStorage.removeItem(_pinFallosKey(email)); } catch (e) { /* se ignora */ } }
+        function quitarTodosPinLocal() {
+            try { Object.keys(localStorage).filter(k => k.startsWith('pin_local_') || k.startsWith('pin_fallos_')).forEach(k => localStorage.removeItem(k)); } catch (e) { /* se ignora */ }
+        }
+        // Cada vez que el operador entra CON internet se renueva la vigencia de su PIN (30 días).
+        function renovarPinLocal(user) {
+            const r = _pinLeer(user.email); if (!r) return;
+            if (r.uid !== user.uid) { quitarPinLocal(user.email); return; }
+            r.verificadoEn = Date.now();
+            try { localStorage.setItem(_pinKey(user.email), JSON.stringify(r)); } catch (e) { /* se ignora */ }
+        }
+        async function verificarPinLocal(email, pin) {
+            const rec = _pinLeer(email);
+            if (!rec) return { ok: false, motivo: 'sin-pin' };
+            if (Date.now() - (rec.verificadoEn || 0) > _PIN_DIAS_VALIDO * 86400000) return { ok: false, motivo: 'vencido' };
+            let f = {}; try { f = JSON.parse(localStorage.getItem(_pinFallosKey(email)) || '{}') || {}; } catch (e) { f = {}; }
+            if (f.hasta && Date.now() < f.hasta) return { ok: false, motivo: 'bloqueado', minutos: Math.ceil((f.hasta - Date.now()) / 60000) };
+            if (f.hasta && Date.now() >= f.hasta) f = {};
+            const calc = await _pinHash(pin, _unb64(rec.salt), rec.iter || _PIN_ITER);
+            const esp = _unb64(rec.hash);
+            let dif = calc.length ^ esp.length; for (let i = 0; i < calc.length && i < esp.length; i++) dif |= calc[i] ^ esp[i];
+            if (dif === 0) { try { localStorage.removeItem(_pinFallosKey(email)); } catch (e) { /* se ignora */ } return { ok: true, rec }; }
+            const n = (f.n || 0) + 1;
+            const bloqueo = n >= _PIN_MAX_FALLOS ? Date.now() + _PIN_BLOQUEO_MS : null;
+            try { localStorage.setItem(_pinFallosKey(email), JSON.stringify(bloqueo ? { n: 0, hasta: bloqueo } : { n })); } catch (e) { /* se ignora */ }
+            return bloqueo ? { ok: false, motivo: 'bloqueado', minutos: Math.ceil(_PIN_BLOQUEO_MS / 60000) } : { ok: false, motivo: 'incorrecto', restantes: _PIN_MAX_FALLOS - n };
+        }
+
+        function _crearOverlayPin(tituloHtml, cuerpoHtml) {
+            const ov = document.createElement('div');
+            ov.className = 'modal activo'; ov.style.zIndex = '3000';
+            ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true');
+            const caja = document.createElement('div');
+            caja.className = 'modal-content'; caja.style.maxWidth = '440px';
+            caja.innerHTML = '<h3 style="margin:0 0 12px;font-size:1rem;border:none;padding:0;color:#fff;">' + tituloHtml + '</h3>' + cuerpoHtml;
+            ov.append(caja); document.body.appendChild(ov);
+            return { ov, caja, cerrar: () => ov.remove() };
+        }
+        const _campoPin = (id, etiqueta) => '<div class="form-group"><label for="' + id + '">' + etiqueta + '</label><input type="password" id="' + id + '" class="form-control" inputmode="numeric" maxlength="6" autocomplete="off" style="letter-spacing:6px;font-size:18px;"></div>';
+
+        window.abrirDialogoPin = function () {
+            const u = auth.currentUser;
+            if (!u) { mostrarToast('warning', 'Sin sesión', 'Inicia sesión con internet para crear tu PIN.'); return; }
+            const tiene = !!_pinLeer(u.email);
+            const esMaster = !!(window.usuarioActual && window.usuarioActual.esMaster);
+            const { caja, cerrar } = _crearOverlayPin('<i class="fa-solid fa-key" style="color:var(--primary);margin-right:6px;"></i>' + (tiene ? 'Cambiar mi PIN' : 'Crear mi PIN para trabajar sin internet'),
+                '<div style="font-size:13px;color:var(--text-light);line-height:1.5;margin-bottom:12px;">Si se va el internet y la sesión está cerrada, podrás entrar a esta PC con este PIN (4 a 6 números). Se guarda solo en este equipo y <strong>no es tu contraseña</strong>.</div>'
+                + _campoPin('pinNuevo1', 'PIN nuevo:') + _campoPin('pinNuevo2', 'Repite el PIN:')
+                + '<div id="pinMsg" style="color:var(--danger);font-size:13px;min-height:18px;margin-bottom:8px;"></div>'
+                + '<div style="display:flex;gap:10px;"><button type="button" id="pinNo" class="btn btn-secondary" style="flex:1;">' + (tiene ? 'Cancelar' : 'Ahora no') + '</button><button type="button" id="pinOk" class="btn btn-primary" style="flex:2;">Guardar PIN</button></div>'
+                + (tiene ? '<div style="margin-top:12px;font-size:12px;"><a href="#" id="pinQuitar" style="color:var(--text-muted);">Quitar mi PIN de este equipo</a></div>' : '')
+                + (esMaster ? '<div style="margin-top:8px;font-size:12px;"><a href="#" id="pinQuitarTodos" style="color:var(--text-muted);">Borrar los PIN de TODOS los usuarios de este equipo</a></div>' : ''));
+            const q = (id) => caja.querySelector('#' + id);
+            const msg = (t) => { q('pinMsg').textContent = t; };
+            q('pinNo').addEventListener('click', cerrar);
+            q('pinOk').addEventListener('click', async () => {
+                const a = q('pinNuevo1').value.trim(), b = q('pinNuevo2').value.trim();
+                if (!/^\d{4,6}$/.test(a)) return msg('El PIN debe tener de 4 a 6 números.');
+                if (a !== b) return msg('Los dos PIN no coinciden.');
+                if (_pinDebil(a)) return msg('Ese PIN es muy fácil de adivinar (1234, 0000...). Elige otro.');
+                q('pinOk').disabled = true;
+                try { await guardarPinLocal(u, a); cerrar(); mostrarToast('success', 'PIN guardado', 'Ya puedes entrar sin internet en esta PC con tu PIN.'); }
+                catch (e) { msg('No se pudo guardar el PIN en este equipo.'); q('pinOk').disabled = false; }
+            });
+            const quitar = caja.querySelector('#pinQuitar');
+            if (quitar) quitar.addEventListener('click', (ev) => { ev.preventDefault(); quitarPinLocal(u.email); cerrar(); mostrarToast('info', 'PIN quitado', 'Ya no podrás entrar sin internet con este usuario en esta PC.'); });
+            const quitarT = caja.querySelector('#pinQuitarTodos');
+            if (quitarT) quitarT.addEventListener('click', async (ev) => {
+                ev.preventDefault();
+                if (!(await window.confirmar('¿Borrar los PIN de todos los usuarios de esta PC? Cada uno tendrá que crear el suyo de nuevo (con internet).', { peligro: true, textoSi: 'Borrar' }))) return;
+                quitarTodosPinLocal(); cerrar(); mostrarToast('info', 'PIN borrados', 'Se borraron los PIN de esta PC.');
+            });
+            setTimeout(() => { const i = q('pinNuevo1'); if (i) i.focus(); }, 50);
+        };
+        function ofrecerCrearPin(user) {
+            try {
+                if (window._sesionLocal || !auth.currentUser || _pinLeer(user.email)) return;
+                const k = 'pin_ofrecido_' + _pinSlug(user.email);
+                if (sessionStorage.getItem(k)) return;
+                sessionStorage.setItem(k, '1');
+                window.abrirDialogoPin();
+            } catch (e) { /* opcional */ }
+        }
+
+        // ---- Entrada sin internet con PIN ----
+        async function entrarConPinLocal(email, pin, msgError) {
+            const mostrar = (html) => { msgError.innerHTML = html; msgError.style.display = 'block'; };
+            let r;
+            try { r = await verificarPinLocal(email, pin); } catch (e) { mostrar('No se pudo validar el PIN en este equipo.'); return false; }
+            if (!r.ok) {
+                if (r.motivo === 'sin-pin') mostrar('Sin internet: este equipo no tiene PIN para este usuario.<br>Conéctate a internet una vez, inicia sesión y crea tu PIN.');
+                else if (r.motivo === 'vencido') mostrar('Tu PIN venció (más de ' + _PIN_DIAS_VALIDO + ' días sin entrar con internet).<br>Conéctate una vez para renovarlo.');
+                else if (r.motivo === 'bloqueado') mostrar('<i class="fa-solid fa-lock"></i> Demasiados intentos. Espera <strong>' + r.minutos + ' minuto(s)</strong>.');
+                else mostrar('PIN incorrecto.<br>Te quedan <strong>' + r.restantes + ' intento(s)</strong>.');
+                return false;
+            }
+            window._sesionLocal = true;
+            try { await disableNetwork(db); } catch (e) { /* se ignora */ }
+            msgError.style.display = 'none';
+            _appArrancadaPara = null;
+            await manejarCambioAuth({ uid: r.rec.uid, email: r.rec.correo, _local: true });
+            if (!window.usuarioActual) {            // faltaba el perfil guardado: no se entra
+                window._sesionLocal = false;
+                try { await enableNetwork(db); } catch (e) { /* se ignora */ }
+                return false;
+            }
+            mostrarToast('warning', 'Modo sin conexión (PIN)', 'Los tickets quedan en la cola de esta PC. Cuando vuelva el internet pulsa «Conectar» y escribe tu contraseña para subirlos.', 9000);
+            iniciarVigilanteReconexion();
+            return true;
+        }
+
+        // ---- Volver a conectar: se pide la contraseña de Firebase UNA vez y se suben los tickets de ese operador ----
+        let _vigilanteTimer = null, _avisoReconexionHasta = 0;
+        async function hayInternetReal() {
+            try {
+                const c = new AbortController(); const t = setTimeout(() => c.abort(), 5000);
+                await fetch('https://www.google.com/generate_204', { mode: 'no-cors', cache: 'no-store', signal: c.signal });
+                clearTimeout(t); return true;
+            } catch (e) { return false; }
+        }
+        function detenerVigilanteReconexion() { if (_vigilanteTimer) { clearInterval(_vigilanteTimer); _vigilanteTimer = null; } }
+        function iniciarVigilanteReconexion() {
+            detenerVigilanteReconexion();
+            _vigilanteTimer = setInterval(async () => {
+                if (!window._sesionLocal) { detenerVigilanteReconexion(); return; }
+                if (Date.now() < _avisoReconexionHasta) return;
+                if (await hayInternetReal()) {
+                    _avisoReconexionHasta = Date.now() + 10 * 60 * 1000;
+                    const b = document.getElementById('btnReconectar'); if (b) b.classList.add('pulso-reconectar');
+                    mostrarToast('success', 'Volvió el internet', 'Pulsa «Conectar» (arriba) y escribe tu contraseña para subir tus tickets.', 12000);
+                }
+            }, 30000);
+        }
+        async function reconectarSesionLocal(clave) {
+            const email = window.usuarioActual.usuario;
+            const docIdEmail = email.replace(/[@.]/g, '_');
+            _loginEnCurso = true;
+            try {
+                await Promise.race([signInWithEmailAndPassword(auth, email, clave), new Promise((_, rej) => setTimeout(() => rej({ code: 'auth/network-request-failed' }), 15000))]);
+                limpiarIntentosUI(docIdEmail);
+                try { await enableNetwork(db); } catch (e) { /* se ignora */ }
+                const libre = await verificarSesionUnicaYRegistrar(docIdEmail, email);
+                if (!libre) {
+                    try { await disableNetwork(db); } catch (e) { /* se ignora */ }
+                    await signOut(auth);
+                    return { ok: false, msg: 'Esta cuenta ya está conectada en otro dispositivo. Sigues trabajando en modo sin conexión.' };
+                }
+                window._sesionLocal = false;
+                detenerVigilanteReconexion();
+                _loginEnCurso = false;
+                _appArrancadaPara = null;
+                await manejarCambioAuth(auth.currentUser);
+                renovarPinLocal(auth.currentUser);
+                mostrarToast('success', 'Conectado', 'Tu sesión volvió a la normalidad. Se están subiendo tus tickets.');
+                return { ok: true };
+            } catch (e) {
+                try { if (window._sesionLocal) await disableNetwork(db); } catch (e2) { /* se ignora */ }
+                if (e && (e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential' || e.code === 'auth/user-not-found')) {
+                    const n = (leerIntentosUI(docIdEmail).intentos || 0) + 1;
+                    guardarIntentosUI(docIdEmail, { intentos: n, bloqueadoHasta: n >= MAX_INTENTOS_UI ? Date.now() + BLOQUEO_UI_MS : null });
+                    return { ok: false, msg: 'Contraseña incorrecta. Recuerda: aquí va tu contraseña de siempre, no el PIN.' };
+                }
+                return { ok: false, msg: window.traducirErrorFirebase ? window.traducirErrorFirebase(e) : 'No se pudo conectar todavía.' };
+            } finally { _loginEnCurso = false; }
+        }
+        window.abrirDialogoReconexion = function () {
+            if (!window._sesionLocal || !window.usuarioActual) return;
+            const email = window.usuarioActual.usuario;
+            const bl = leerIntentosUI(email.replace(/[@.]/g, '_')).bloqueadoHasta;
+            if (bl && Date.now() < bl) { mostrarToast('error', 'Bloqueado', 'Demasiados intentos. Espera ' + Math.ceil((bl - Date.now()) / 60000) + ' minuto(s). Puedes seguir trabajando sin conexión.'); return; }
+            const { caja, cerrar } = _crearOverlayPin('<i class="fa-solid fa-wifi" style="color:var(--primary);margin-right:6px;"></i>Conectar y subir mis tickets',
+                '<div style="font-size:13px;color:var(--text-light);line-height:1.5;margin-bottom:12px;">Escribe tu <strong>contraseña</strong> de siempre (no el PIN) para volver a conectarte. Mientras tanto puedes seguir trabajando sin internet.</div>'
+                + '<div class="form-group"><label for="reconClave">Contraseña de <span id="reconCorreo"></span>:</label><input type="password" id="reconClave" class="form-control" autocomplete="current-password"></div>'
+                + '<div id="reconMsg" style="color:var(--danger);font-size:13px;min-height:18px;margin-bottom:8px;"></div>'
+                + '<div style="display:flex;gap:10px;"><button type="button" id="reconNo" class="btn btn-secondary" style="flex:1;">Después</button><button type="button" id="reconOk" class="btn btn-primary" style="flex:2;">Conectar</button></div>');
+            caja.querySelector('#reconCorreo').textContent = email;
+            const clave = caja.querySelector('#reconClave'), msg = caja.querySelector('#reconMsg'), ok = caja.querySelector('#reconOk');
+            caja.querySelector('#reconNo').addEventListener('click', cerrar);
+            const ir = async () => {
+                if (!clave.value) { msg.textContent = 'Escribe tu contraseña.'; return; }
+                ok.disabled = true; msg.textContent = 'Conectando...'; msg.style.color = 'var(--text-light)';
+                const r = await reconectarSesionLocal(clave.value);
+                if (r.ok) { cerrar(); return; }
+                msg.style.color = 'var(--danger)'; msg.textContent = r.msg; ok.disabled = false;
+            };
+            ok.addEventListener('click', ir);
+            clave.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); ir(); } if (ev.key === 'Escape') cerrar(); });
+            setTimeout(() => clave.focus(), 50);
+        };
+        document.getElementById('btnPin').addEventListener('click', () => window.abrirDialogoPin());
+        document.getElementById('btnReconectar').addEventListener('click', () => window.abrirDialogoReconexion());
+
         let _loginEnCurso = false;
 
         document.getElementById('formLogin').addEventListener('submit', async (e) => {
@@ -6882,12 +7110,19 @@
                 limpiarIntentosUI(docIdEmail);
             }
 
+            // Sin internet: en el campo Contraseña se escribe el PIN del equipo.
+            if (!navigator.onLine) {
+                mostrarLoading('Validando PIN...');
+                try { await entrarConPinLocal(email, password, msgError); } finally { ocultarLoading(); }
+                return;
+            }
+
             mostrarLoading('Iniciando sesión...');
             iniciarProgressBar();
             _loginEnCurso = true;
 
             try {
-                await signInWithEmailAndPassword(auth, email, password);
+                await Promise.race([signInWithEmailAndPassword(auth, email, password), new Promise((_, rej) => setTimeout(() => rej({ code: 'auth/network-request-failed' }), 15000))]);
                 limpiarIntentosUI(docIdEmail);
 
                 const sesionLibre = await verificarSesionUnicaYRegistrar(docIdEmail, email);
@@ -6903,6 +7138,14 @@
                 await manejarCambioAuth(auth.currentUser);
                 if (auth.currentUser) mostrarToast('success', 'Bienvenido', 'Has iniciado sesión correctamente.');
             } catch (authError) {
+                if (authError.code === 'auth/network-request-failed') {
+                    // Hay red local pero no internet: si el operador tiene PIN en este equipo, se entra con el PIN.
+                    _loginEnCurso = false;
+                    if (_pinLeer(email)) { await entrarConPinLocal(email, password, msgError); return; }
+                    msgError.innerHTML = 'Sin conexión a internet. Revisa tu red.<br>Si ya creaste tu PIN en este equipo, escríbelo en el campo Contraseña.';
+                    msgError.style.display = 'block';
+                    return;
+                }
                 if (authError.code === 'auth/wrong-password' ||
                     authError.code === 'auth/user-not-found' ||
                     authError.code === 'auth/invalid-credential') {
@@ -8042,6 +8285,7 @@
                         await setDoc(doc(db, "conectados", docIdBaja), { status: 0, sessionId: null, ultimaDesconexion: Timestamp.now() }, { merge: true });
                         localStorage.removeItem('mi_session_id_' + docIdBaja);
                     } catch (errBaja) { /* se ignora */ }
+                    quitarPinLocal(user.email);
                     await signOut(auth);
                     const msgBaja = document.getElementById('msgError');
                     msgBaja.innerText = 'Acceso denegado: esta cuenta fue desactivada. Consulta con el administrador.';
@@ -8089,7 +8333,9 @@
                 }
                 vistaLogin.style.display = 'none';
                 vistaPrincipal.style.display = 'block';
-                document.getElementById('nombreUsuarioActivo').innerText = window.etiquetaOperador(user.email, nombreUsuario);
+                document.getElementById('nombreUsuarioActivo').innerText = window.etiquetaOperador(user.email, nombreUsuario) + (user._local ? ' · MODO SIN CONEXIÓN (PIN)' : '');
+                document.getElementById('btnPin').style.display = user._local ? 'none' : 'inline-block';
+                document.getElementById('btnReconectar').style.display = user._local ? 'inline-block' : 'none';
                 cambiarEstadoFormularioEntrada(!!puertoSeleccionado && keepReading);
                 document.getElementById('btnAbrirConfig').style.display = 'inline-block';
                 document.getElementById('btnAbrirConfigImpresion').style.display = 'inline-block';
@@ -8143,6 +8389,7 @@
                 cambiarEstadoFormularioEntrada(false);
                 if (typeof autoConectarPuerto === 'function') autoConectarPuerto();
                 iniciarCierresTurno();
+                if (!user._local && navigator.onLine) { renovarPinLocal(user); setTimeout(() => ofrecerCrearPin(user), 2500); }
             } else {
                 detenerCierresTurno();
                 detenerHeartbeatRespaldo();
@@ -8154,6 +8401,8 @@
                 panelEstado.tickets = []; panelEstado.cargadoEn = 0;
                 if (window.actualizarBadgePendientes) window.actualizarBadgePendientes();
                 document.getElementById('btnTabUsuarios').style.display = 'none';
+                document.getElementById('btnPin').style.display = 'none';
+                document.getElementById('btnReconectar').style.display = 'none';
                 window.usuarioActual = null;
                 window._ultimaListaFirestorePendientes = [];
                 window.clientesCache = [];
@@ -8167,6 +8416,7 @@
         // Mientras el formulario de login valida la sesión única, él mismo completa el arranque.
         onAuthStateChanged(auth, (user) => {
             if (user && _loginEnCurso) return;
+            if (!user && window._sesionLocal) return;   // sesión local con PIN: no es un cierre de sesión real
             return manejarCambioAuth(user);
         });
 
@@ -8184,6 +8434,12 @@
             }
             if (typeof desconectarPuerto === 'function') await desconectarPuerto();
             await signOut(auth);
+            if (window._sesionLocal) {                   // la sesión local no pasa por Firebase: se cierra a mano
+                window._sesionLocal = false;
+                detenerVigilanteReconexion();
+                await manejarCambioAuth(null);
+                try { await enableNetwork(db); } catch (e) { /* se ignora */ }
+            }
         });
 
         document.getElementById('btnConfirmarSalida').addEventListener('click', async () => {
@@ -8484,7 +8740,7 @@
                 empresa: document.getElementById('dirEmpresa').value.trim(),
                 estado: document.getElementById('dirEstado').value,
                 notas: document.getElementById('dirNotas').value.trim(),
-                usuarioCreador: auth.currentUser ? auth.currentUser.email : null,
+                usuarioCreador: auth.currentUser ? auth.currentUser.email : ((window.usuarioActual && window.usuarioActual.usuario) || null),
                 empresaOwner: window.usuarioActual ? window.usuarioActual.empresa : null
             };
             if (!datos.cedula) { mostrarToast('warning', 'Falta cédula', 'Ingrese la cédula del chofer.'); return; }
@@ -8512,7 +8768,7 @@
                 numMotor: document.getElementById('tfNumMotor').value.trim(),
                 vin: document.getElementById('tfVin').value.trim(),
                 notas: document.getElementById('tfNotas').value.trim(),
-                usuarioCreador: auth.currentUser ? auth.currentUser.email : null,
+                usuarioCreador: auth.currentUser ? auth.currentUser.email : ((window.usuarioActual && window.usuarioActual.usuario) || null),
                 empresaOwner: window.usuarioActual ? window.usuarioActual.empresa : null
             };
             if (typeof window.guardarTaraFirestore === 'function') await window.guardarTaraFirestore(datos, placaOriginal);
